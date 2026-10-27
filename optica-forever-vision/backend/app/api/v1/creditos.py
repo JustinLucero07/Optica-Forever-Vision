@@ -172,18 +172,51 @@ def pagar_cuota(
     from app.core.metodos_pago import validar_metodo_cuenta
     validar_metodo_cuenta(cuenta, data.metodo_pago, es_ingreso=True)
 
-    cuota.monto_pagado = Decimal(str(data.monto))
-    cuota.fecha_pago = data.fecha_pago
-    cuota.estado = "pagado"
+    # El monto puede superar el saldo de esta cuota: el excedente se reparte
+    # automáticamente entre las siguientes cuotas pendientes (pago adelantado/junto).
+    pendientes = sorted(
+        (q for q in credito.cuotas if q.numero_cuota >= cuota.numero_cuota and q.estado != "pagado"),
+        key=lambda q: q.numero_cuota,
+    )
+    total_pendiente = sum((q.monto - q.monto_pagado) for q in pendientes)
+    monto = Decimal(str(data.monto))
+    if monto <= 0:
+        raise HTTPException(status_code=422, detail="El monto debe ser mayor a 0")
+    if monto > total_pendiente + Decimal("0.01"):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"El monto (${monto}) supera el saldo pendiente desde la cuota "
+                f"{cuota.numero_cuota} en adelante (${total_pendiente:.2f})"
+            ),
+        )
 
-    # registrar cobro
+    restante = monto
+    cuotas_pagadas: list[CuotaCredito] = []
+    for q in pendientes:
+        if restante <= 0:
+            break
+        pendiente_q = q.monto - q.monto_pagado
+        aplicar = min(restante, pendiente_q)
+        q.monto_pagado = q.monto_pagado + aplicar
+        restante -= aplicar
+        if q.monto_pagado >= q.monto - Decimal("0.01"):
+            q.estado = "pagado"
+            q.fecha_pago = data.fecha_pago
+        cuotas_pagadas.append(q)
+
+    # registrar cobro (uno solo por el monto total, aunque cubra varias cuotas)
     from app.core.numeradores import siguiente_numero as sig_num
     num_cobro = sig_num(db, "numerador_cobro", "COB")
-    concepto = f"Cuota {cuota.numero_cuota}/{credito.numero_cuotas} — {credito.numero}"
+    if len(cuotas_pagadas) > 1:
+        rango = f"{cuotas_pagadas[0].numero_cuota}-{cuotas_pagadas[-1].numero_cuota}"
+        concepto = f"Cuotas {rango}/{credito.numero_cuotas} — {credito.numero}"
+    else:
+        concepto = f"Cuota {cuota.numero_cuota}/{credito.numero_cuotas} — {credito.numero}"
     if credito.paciente_id:
         pac = db.get(Paciente, credito.paciente_id)
         if pac:
-            concepto = f"Cuota {cuota.numero_cuota}/{credito.numero_cuotas} — {credito.numero} ({pac.apellidos} {pac.nombres})"
+            concepto += f" ({pac.apellidos} {pac.nombres})"
 
     cobro = Cobro(
         numero=num_cobro,
@@ -192,14 +225,14 @@ def pagar_cuota(
         cuenta_bancaria_id=data.cuenta_bancaria_id,
         fecha=data.fecha_pago,
         concepto=concepto,
-        monto=Decimal(str(data.monto)),
+        monto=monto,
         metodo_pago=data.metodo_pago,
         referencia=data.referencia,
         usuario_id=current.id,
     )
     db.add(cobro)
 
-    cuenta.saldo_actual = cuenta.saldo_actual + Decimal(str(data.monto))
+    cuenta.saldo_actual = cuenta.saldo_actual + monto
     _actualizar_estado(credito)
     db.commit()
     db.refresh(credito)

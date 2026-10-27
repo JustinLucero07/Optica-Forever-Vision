@@ -46,9 +46,12 @@ function estadoColor(e: string) {
   return e === "pagado" ? "default" : e === "vencido" ? "destructive" : e === "vigente" ? "secondary" : "outline"
 }
 
-async function printComprobante(credito: Credito, cuota: Cuota, firma = "") {
+async function printComprobante(credito: Credito, cuotas: Cuota[], montoTotal: number, fechaPago: string, firma = "") {
   const logo = (await import("@/store/brand")).useBrandStore.getState().logo
   const saldo = Number(credito.monto_total) - Number(credito.monto_pagado)
+  const primera = cuotas[0]
+  const ultima = cuotas[cuotas.length - 1]
+  const rango = cuotas.length > 1 ? `${primera.numero_cuota}-${ultima.numero_cuota}` : `${primera.numero_cuota}`
   const html = `<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>Comprobante Abono</title>
 <style>${PDF_BASE_CSS}</style></head><body>
@@ -58,8 +61,8 @@ async function printComprobante(credito: Credito, cuota: Cuota, firma = "") {
     <div class="doc-hdr-title">Comprobante de Abono</div>
   </div>
   <div class="doc-hdr-right">
-    <div class="num">${cuota.numero_cuota}/${credito.numero_cuotas}</div>
-    <div class="fecha">Cuota · ${credito.numero}</div>
+    <div class="num">${rango}/${credito.numero_cuotas}</div>
+    <div class="fecha">Cuota${cuotas.length > 1 ? "s" : ""} · ${credito.numero}</div>
   </div>
 </div>
 <div class="doc-body">
@@ -68,10 +71,10 @@ async function printComprobante(credito: Credito, cuota: Cuota, firma = "") {
     <div class="doc-grid">
       <span class="lbl">Paciente</span><span class="val"><strong>${credito.paciente_nombre ?? "—"}</strong></span>
       <span class="lbl">Crédito N°</span><span class="val">${credito.numero}</span>
-      <span class="lbl">Cuota</span><span class="val">${cuota.numero_cuota} de ${credito.numero_cuotas}</span>
-      <span class="lbl">Vencimiento</span><span class="val">${fmtDate(cuota.fecha_vencimiento)}</span>
-      <span class="lbl">Fecha de pago</span><span class="val">${cuota.fecha_pago ? fmtDate(cuota.fecha_pago) : fmtDate(new Date().toISOString())}</span>
-      <span class="lbl">Monto abonado</span><span class="val"><strong style="font-size:16px;color:#0891b2">${fmt(Number(cuota.monto_pagado))}</strong></span>
+      <span class="lbl">Cuota${cuotas.length > 1 ? "s" : ""}</span><span class="val">${rango} de ${credito.numero_cuotas}</span>
+      <span class="lbl">Vencimiento</span><span class="val">${fmtDate(primera.fecha_vencimiento)}</span>
+      <span class="lbl">Fecha de pago</span><span class="val">${fmtDate(fechaPago)}</span>
+      <span class="lbl">Monto abonado</span><span class="val"><strong style="font-size:16px;color:#0891b2">${fmt(montoTotal)}</strong></span>
     </div>
   </div>
   <div class="doc-section">
@@ -253,18 +256,26 @@ export default function Creditos() {
       `/creditos/${pagandoCuota!.credito.id}/cuotas/${pagandoCuota!.cuota.id}/pagar`,
       { monto: Number(d.monto), fecha_pago: d.fecha_pago, cuenta_bancaria_id: Number(d.cuenta_bancaria_id), metodo_pago: d.metodo_pago, referencia: d.referencia || null }
     ),
-    onSuccess: (data) => {
+    onSuccess: (data, variables) => {
       qc.invalidateQueries({ queryKey: ["creditos"] })
       qc.invalidateQueries({ queryKey: ["credito", expandido] })
       qc.invalidateQueries({ queryKey: ["cobros"] })
       qc.invalidateQueries({ queryKey: ["cuentas-bancarias"] })
-      const cuotaPagada = pagandoCuota!.cuota
+      const cuotasAntes = pagandoCuota!.credito.cuotas ?? []
       const creditoActualizado = data.data as Credito
       setPagandoCuota(null)
       toast.success("Pago registrado")
-      // print receipt
-      const cuotaActualizada = creditoActualizado.cuotas?.find(q => q.id === cuotaPagada.id)
-      if (cuotaActualizada) printComprobante(creditoActualizado, cuotaActualizada, currentUser?.firma_url ?? config?.firma_electronica ?? "")
+      // print receipt — incluye todas las cuotas a las que se les aplicó este pago
+      // (si el monto superó la cuota original, el excedente pasó a las siguientes)
+      const cuotasAfectadas = (creditoActualizado.cuotas ?? [])
+        .filter(q => {
+          const antes = cuotasAntes.find(a => a.id === q.id)
+          return antes && Number(q.monto_pagado) > Number(antes.monto_pagado)
+        })
+        .sort((a, b) => a.numero_cuota - b.numero_cuota)
+      if (cuotasAfectadas.length > 0) {
+        printComprobante(creditoActualizado, cuotasAfectadas, Number(variables.monto), variables.fecha_pago, currentUser?.firma_url ?? config?.firma_electronica ?? "")
+      }
     },
     onError: (e) => toast.error(errMsg(e, "Error")),
   })
@@ -292,6 +303,14 @@ export default function Creditos() {
     const q = busqVenta.toLowerCase()
     return !q || v.numero.toLowerCase().includes(q) || (v.paciente_nombre ?? "").toLowerCase().includes(q)
   })
+
+  // Saldo pendiente desde la cuota que se está pagando en adelante: si el monto
+  // ingresado supera esa cuota, el excedente se reparte en las siguientes (backend las cascada).
+  const saldoDesdeCuotaPagando = pagandoCuota
+    ? (pagandoCuota.credito.cuotas ?? [])
+      .filter(q => q.numero_cuota >= pagandoCuota.cuota.numero_cuota && q.estado !== "pagado")
+      .reduce((acc, q) => acc + (Number(q.monto) - Number(q.monto_pagado)), 0)
+    : 0
 
   const cuotasDetalle = creditoDetalle?.cuotas ?? []
 
@@ -457,7 +476,7 @@ export default function Creditos() {
                                           <Button variant="outline" size="sm" onClick={() => abrirPago(creditoDetalle, q)}>Pagar</Button>
                                         )}
                                         {q.estado === "pagado" && (
-                                          <Button variant="ghost" size="sm" onClick={() => printComprobante(creditoDetalle, q, currentUser?.firma_url ?? config?.firma_electronica ?? "")}>
+                                          <Button variant="ghost" size="sm" onClick={() => printComprobante(creditoDetalle, [q], Number(q.monto_pagado), q.fecha_pago ?? hoy, currentUser?.firma_url ?? config?.firma_electronica ?? "")}>
                                             <Printer className="h-3 w-3" />
                                           </Button>
                                         )}
@@ -619,14 +638,14 @@ export default function Creditos() {
             {pagandoCuota && (
               <p className="text-sm text-muted-foreground">
                 Vencimiento: <strong>{fmtDate(pagandoCuota.cuota.fecha_vencimiento)}</strong> ·
-                Saldo: <strong className="text-foreground">{fmt(Number(pagandoCuota.cuota.monto) - Number(pagandoCuota.cuota.monto_pagado))}</strong>
+                Saldo de esta cuota: <strong className="text-foreground">{fmt(Number(pagandoCuota.cuota.monto) - Number(pagandoCuota.cuota.monto_pagado))}</strong>
               </p>
             )}
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1">
                 <Label>Monto ($) *</Label>
                 <Input type="number" step="0.01" min="0.01"
-                  max={pagandoCuota ? (Number(pagandoCuota.cuota.monto) - Number(pagandoCuota.cuota.monto_pagado)).toFixed(2) : undefined}
+                  max={saldoDesdeCuotaPagando.toFixed(2)}
                   {...rP("monto", { required: true })} />
               </div>
               <div className="space-y-1">
@@ -652,13 +671,16 @@ export default function Creditos() {
               <Label>Referencia</Label>
               <Input placeholder="Nro. cheque, transferencia…" {...rP("referencia")} />
             </div>
+            <p className="text-xs text-muted-foreground">
+              Si paga más de ${fmt(Number(pagandoCuota?.cuota.monto ?? 0) - Number(pagandoCuota?.cuota.monto_pagado ?? 0)).slice(1)}, el excedente se aplica automáticamente a las siguientes cuotas pendientes (hasta ${fmt(saldoDesdeCuotaPagando)}).
+            </p>
             <p className="text-xs text-muted-foreground">Al confirmar se imprimirá el comprobante de abono automáticamente.</p>
           </DialogBody>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setPagandoCuota(null)}>Cancelar</Button>
             <Button type="submit" disabled={pagarMut.isPending || (() => {
               if (!pagandoCuota) return false
-              const saldoCuota = Number(pagandoCuota.cuota.monto) - Number(pagandoCuota.cuota.monto_pagado)
+              const saldoCuota = saldoDesdeCuotaPagando
               const m = parseFloat(watchP("monto") || "0")
               return m <= 0 || m > saldoCuota
             })()}>
