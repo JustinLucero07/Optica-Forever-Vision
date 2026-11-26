@@ -15,7 +15,7 @@ from app.models.user import User
 from app.schemas.tesoreria import (
     CobroCreate, CobroOut, CobroUpdate,
     CuentaBancariaCreate, CuentaBancariaOut,
-    CxPCreate, CxPOut, CxPPago,
+    CxPCreate, CxPOut, CxPPago, CxPPagoMultiple,
     EgresoCreate, EgresoOut, EgresoUpdate,
     TransferenciaCreate, TransferenciaOut,
 )
@@ -412,6 +412,85 @@ def eliminar_cxp(
         raise HTTPException(status_code=422, detail="No se puede eliminar una CxP con pagos registrados")
     db.delete(cxp)
     db.commit()
+
+
+@router.post("/cxp/pago-multiple", response_model=list[CxPOut])
+def registrar_pago_cxp_multiple(
+    data: CxPPagoMultiple,
+    db: Session = Depends(get_db),
+    current: User = Depends(require_roles("admin", "cajero")),
+):
+    """Un solo pago (ej. una transferencia) que cubre varias facturas.
+
+    Se reparte de la factura más antigua a la más reciente; se crea un egreso por
+    factura (para poder revertirlo individualmente) con la misma referencia.
+    Todo o nada: si algo falla no se registra ningún pago.
+    """
+    ids = list(dict.fromkeys(data.cxp_ids))
+    if not ids:
+        raise HTTPException(status_code=422, detail="Selecciona al menos una factura")
+
+    facturas = db.execute(
+        select(CuentaPorPagar).where(CuentaPorPagar.id.in_(ids)).with_for_update()
+    ).scalars().all()
+    if len(facturas) != len(ids):
+        raise HTTPException(status_code=404, detail="Alguna de las facturas no existe")
+    facturas = sorted(
+        (f for f in facturas if f.estado != "pagado"),
+        key=lambda f: (f.fecha_emision, f.id),
+    )
+    if not facturas:
+        raise HTTPException(status_code=409, detail="Las facturas seleccionadas ya están pagadas")
+
+    total_pendiente = round(sum(float(f.monto_total) - float(f.monto_pagado) for f in facturas), 2)
+    monto = total_pendiente if data.monto is None else round(data.monto, 2)
+    if monto <= 0:
+        raise HTTPException(status_code=422, detail="El monto debe ser mayor a 0")
+    if monto > total_pendiente + 0.01:
+        raise HTTPException(
+            status_code=422,
+            detail=f"El monto excede el pendiente de las facturas seleccionadas (${total_pendiente:.2f})",
+        )
+
+    cuenta = db.execute(
+        select(CuentaBancaria).where(CuentaBancaria.id == data.cuenta_bancaria_id).with_for_update()
+    ).scalar_one_or_none()
+    if not cuenta:
+        raise HTTPException(status_code=404, detail="Cuenta bancaria no encontrada")
+    validar_metodo_cuenta(cuenta, data.metodo_pago, es_ingreso=False)
+    if float(cuenta.saldo_actual) < monto - 0.001:
+        raise HTTPException(status_code=422, detail=f"Saldo insuficiente en {cuenta.nombre} — disponible: ${float(cuenta.saldo_actual):.2f}")
+
+    restante = monto
+    pagadas: list[CuentaPorPagar] = []
+    for f in facturas:
+        if restante <= 0.009:
+            break
+        aplicar = round(min(restante, float(f.monto_total) - float(f.monto_pagado)), 2)
+        if aplicar <= 0:
+            continue
+        db.add(Egreso(
+            numero=siguiente_numero(db, "numerador_egreso", "EGR"),
+            cuenta_bancaria_id=data.cuenta_bancaria_id,
+            cxp_id=f.id,
+            fecha=data.fecha,
+            categoria="Bisel y Lunas",
+            concepto=f"Pago {f.proveedor} — {f.concepto}",
+            monto=aplicar,
+            metodo_pago=data.metodo_pago,
+            referencia=data.referencia,
+            usuario_id=current.id,
+        ))
+        f.monto_pagado = float(f.monto_pagado) + aplicar
+        f.estado = "pagado" if float(f.monto_pagado) >= float(f.monto_total) - 0.01 else "parcial"
+        restante = round(restante - aplicar, 2)
+        pagadas.append(f)
+
+    cuenta.saldo_actual = float(cuenta.saldo_actual) - monto
+    db.commit()
+    for f in pagadas:
+        db.refresh(f)
+    return pagadas
 
 
 @router.post("/cxp/{cid}/pago", response_model=CxPOut)

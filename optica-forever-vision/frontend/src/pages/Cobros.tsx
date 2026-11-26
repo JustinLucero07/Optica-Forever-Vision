@@ -273,48 +273,69 @@ export default function Cobros() {
     setDialogNuevoItem(cxpId)
   }
 
-  const [pagandoProveedor, setPagandoProveedor] = useState<string | null>(null)
+  // Buscador y selección de facturas para pagarlas juntas (una sola transferencia)
+  const [busqCxP, setBusqCxP] = useState("")
+  const [selCxP, setSelCxP] = useState<Set<number>>(new Set())
+  const cxpsFiltradas = (() => {
+    const q = busqCxP.trim().toLowerCase()
+    return q ? cxps.filter(c => c.proveedor.toLowerCase().includes(q) || c.concepto.toLowerCase().includes(q)) : cxps
+  })()
+  const pendientesFiltradas = cxpsFiltradas.filter(c => c.estado !== "pagado")
+  const seleccionadas = cxps.filter(c => selCxP.has(c.id) && c.estado !== "pagado")
+  const totalSeleccionado = seleccionadas.reduce((s, c) => s + (c.monto_total - c.monto_pagado), 0)
+  const todasFiltradasSel = pendientesFiltradas.length > 0 && pendientesFiltradas.every(c => selCxP.has(c.id))
+  function toggleSelCxP(id: number) {
+    setSelCxP(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n })
+  }
+  function toggleTodasFiltradas() {
+    setSelCxP(prev => {
+      const n = new Set(prev)
+      if (todasFiltradasSel) pendientesFiltradas.forEach(c => n.delete(c.id))
+      else pendientesFiltradas.forEach(c => n.add(c.id))
+      return n
+    })
+  }
+
+  const [pagandoGrupo, setPagandoGrupo] = useState<{ titulo: string; ids: number[] } | null>(null)
+  const [pagoTodoRef, setPagoTodoRef] = useState("")
   const [pagoTodoMonto, setPagoTodoMonto] = useState("")
   const [pagoTodoCuentaId, setPagoTodoCuentaId] = useState("")
   const [pagoTodoMetodo, setPagoTodoMetodo] = useState("efectivo")
   const [pagoTodoFecha, setPagoTodoFecha] = useState(new Date().toISOString().slice(0, 10))
 
+  // Facturas del grupo que se está pagando, de la más antigua a la más reciente
+  const facturasGrupo = pagandoGrupo
+    ? cxps.filter(c => pagandoGrupo.ids.includes(c.id) && c.estado !== "pagado")
+      .sort((a, b) => a.fecha_emision.localeCompare(b.fecha_emision) || a.id - b.id)
+    : []
+  const totalGrupo = facturasGrupo.reduce((s, c) => s + (c.monto_total - c.monto_pagado), 0)
+
   const pagarTodoMut = useMutation({
-    mutationFn: async () => {
-      const facturas = cxps
-        .filter(c => c.proveedor === pagandoProveedor && c.estado !== "pagado")
-        .sort((a, b) => a.fecha_emision.localeCompare(b.fecha_emision))
-      let restante = Number(pagoTodoMonto)
-      let pagadas = 0
-      for (const f of facturas) {
-        if (restante <= 0.009) break
-        const pendiente = f.monto_total - f.monto_pagado
-        const monto = Math.min(restante, pendiente)
-        if (monto <= 0.009) continue
-        await api.post(`/cxp/${f.id}/pago`, {
-          monto, cuenta_bancaria_id: Number(pagoTodoCuentaId),
-          fecha: pagoTodoFecha, metodo_pago: pagoTodoMetodo, referencia: null,
-        })
-        restante -= monto
-        pagadas++
-      }
-      return pagadas
-    },
+    mutationFn: () => api.post("/cxp/pago-multiple", {
+      cxp_ids: facturasGrupo.map(f => f.id),
+      monto: Number(pagoTodoMonto),
+      cuenta_bancaria_id: Number(pagoTodoCuentaId),
+      fecha: pagoTodoFecha, metodo_pago: pagoTodoMetodo, referencia: pagoTodoRef.trim() || null,
+    }).then(r => r.data as CxP[]),
     onSuccess: (pagadas) => {
       qc.invalidateQueries({ queryKey: ["cxp"] })
+      qc.invalidateQueries({ queryKey: ["egresos"] })
       qc.invalidateQueries({ queryKey: ["cuentas-bancarias"] })
-      setPagandoProveedor(null)
-      toast.success(`${pagadas} factura(s) pagada(s)`)
+      setPagandoGrupo(null)
+      setSelCxP(new Set())
+      toast.success(`${pagadas.length} factura(s) pagada(s) con un solo pago`)
     },
     onError: (e) => toast.error(errMsg(e, "Error al pagar")),
   })
 
-  function abrirPagoTodo(proveedor: string, totalPendiente: number) {
-    setPagoTodoMonto(totalPendiente.toFixed(2))
-    setPagoTodoCuentaId(cuentaPorDefecto(cuentas, "efectivo", false)?.id.toString() ?? "")
-    setPagoTodoMetodo("efectivo")
+  function abrirPagoGrupo(titulo: string, facturas: CxP[]) {
+    const total = facturas.reduce((s, c) => s + (c.monto_total - c.monto_pagado), 0)
+    setPagoTodoMonto(total.toFixed(2))
+    setPagoTodoMetodo("transferencia")
+    setPagoTodoCuentaId(cuentaPorDefecto(cuentas, "transferencia", false)?.id.toString() ?? "")
     setPagoTodoFecha(hoy)
-    setPagandoProveedor(proveedor)
+    setPagoTodoRef("")
+    setPagandoGrupo({ titulo, ids: facturas.map(f => f.id) })
   }
 
   const eliminarCobroMut = useMutation({
@@ -604,14 +625,38 @@ export default function Cobros() {
       {/* Tab: CxP */}
       {tab === "cxp" && (
         <div className="space-y-3">
-          <div className="flex justify-end">
-            {(rol === "admin" || rol === "cajero") && (
-              <Button size="sm" onClick={abrirCxP}><Plus className="h-4 w-4 mr-1" /> Nueva CxP</Button>
-            )}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+              <Input className="pl-9 h-9 w-64" placeholder="Buscar proveedor o factura..." value={busqCxP}
+                onChange={e => { setBusqCxP(e.target.value); setPageCxP(1) }} />
+            </div>
+            {busqCxP && <Button variant="ghost" size="sm" onClick={() => { setBusqCxP(""); setPageCxP(1) }}>Limpiar búsqueda</Button>}
+            {busqCxP && <span className="text-xs text-muted-foreground">{cxpsFiltradas.length} resultado(s)</span>}
+            <div className="ml-auto">
+              {(rol === "admin" || rol === "cajero") && (
+                <Button size="sm" onClick={abrirCxP}><Plus className="h-4 w-4 mr-1" /> Nueva CxP</Button>
+              )}
+            </div>
           </div>
 
+          {seleccionadas.length > 0 && (rol === "admin" || rol === "cajero") && (
+            <div className="sticky top-2 z-10 flex flex-wrap items-center gap-3 rounded-xl border border-primary/30 bg-primary/10 px-4 py-2.5 shadow-sm">
+              <span className="text-sm">
+                <strong>{seleccionadas.length}</strong> factura{seleccionadas.length !== 1 ? "s" : ""} seleccionada{seleccionadas.length !== 1 ? "s" : ""} · Total{" "}
+                <strong className="text-red-600">{fmt(totalSeleccionado)}</strong>
+              </span>
+              <div className="ml-auto flex gap-2">
+                <Button size="sm" variant="ghost" onClick={() => setSelCxP(new Set())}>Quitar selección</Button>
+                <Button size="sm" onClick={() => abrirPagoGrupo(`${seleccionadas.length} factura${seleccionadas.length !== 1 ? "s" : ""} seleccionada${seleccionadas.length !== 1 ? "s" : ""}`, seleccionadas)}>
+                  Pagar seleccionadas
+                </Button>
+              </div>
+            </div>
+          )}
+
           {!cargCxP && cxps.length > 0 && (() => {
-            const pendientes = cxps.filter(c => c.estado !== "pagado")
+            const pendientes = cxpsFiltradas.filter(c => c.estado !== "pagado")
             const porProveedor = Object.values(
               pendientes.reduce((acc: Record<string, { proveedor: string; total: number; facturas: number }>, c) => {
                 const key = c.proveedor
@@ -629,12 +674,16 @@ export default function Cobros() {
                   {porProveedor.map(p => (
                     <div key={p.proveedor} className="border rounded-xl p-3 flex items-center justify-between gap-2">
                       <div className="min-w-0">
-                        <p className="font-medium text-sm truncate">{p.proveedor}</p>
+                        <button className="font-medium text-sm truncate block max-w-full text-left hover:underline hover:text-primary"
+                          title="Ver solo las facturas de este proveedor"
+                          onClick={() => { setBusqCxP(p.proveedor); setPageCxP(1) }}>
+                          {p.proveedor}
+                        </button>
                         <p className="text-xs text-muted-foreground">{p.facturas} factura{p.facturas !== 1 ? "s" : ""}</p>
                         <p className="text-lg font-bold text-red-600">{fmt(p.total)}</p>
                       </div>
                       {(rol === "admin" || rol === "cajero") && (
-                        <Button size="sm" variant="outline" className="shrink-0" onClick={() => abrirPagoTodo(p.proveedor, p.total)}>
+                        <Button size="sm" variant="outline" className="shrink-0" onClick={() => abrirPagoGrupo(p.proveedor, pendientes.filter(c => c.proveedor === p.proveedor))}>
                           Pagar todo
                         </Button>
                       )}
@@ -647,14 +696,19 @@ export default function Cobros() {
 
           {cargCxP && <div className="flex justify-center py-10"><Loader2 className="h-5 w-5 animate-spin text-muted-foreground" /></div>}
           {!cargCxP && cxps.length === 0 && <p className="text-center py-10 text-muted-foreground">No hay cuentas por pagar</p>}
+          {!cargCxP && cxps.length > 0 && cxpsFiltradas.length === 0 && <p className="text-center py-10 text-muted-foreground">Ninguna factura coincide con «{busqCxP}»</p>}
 
           {/* Desktop table */}
-          {!cargCxP && cxps.length > 0 && (
+          {!cargCxP && cxpsFiltradas.length > 0 && (
             <div className="hidden md:block bg-card rounded-2xl border shadow-sm overflow-hidden">
               <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b bg-muted/40">
+                    <th className="w-8 px-2 py-3">
+                      <input type="checkbox" className="h-4 w-4 accent-primary cursor-pointer" title="Seleccionar todas las pendientes"
+                        checked={todasFiltradasSel} disabled={pendientesFiltradas.length === 0} onChange={toggleTodasFiltradas} />
+                    </th>
                     <th className="w-8 px-2 py-3" />
                     <th className="text-left px-4 py-3 font-semibold text-xs text-muted-foreground uppercase tracking-wide">Proveedor</th>
                     <th className="text-left px-4 py-3 font-semibold text-xs text-muted-foreground uppercase tracking-wide">Concepto</th>
@@ -667,9 +721,15 @@ export default function Cobros() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/50">
-                  {cxps.slice((pageCxP - 1) * perPage, pageCxP * perPage).map(c => (
+                  {cxpsFiltradas.slice((pageCxP - 1) * perPage, pageCxP * perPage).map(c => (
                     <>
-                      <tr key={c.id} className={`hover:bg-muted/30 ${c.estado === "pagado" ? "opacity-60" : ""}`}>
+                      <tr key={c.id} className={`hover:bg-muted/30 ${c.estado === "pagado" ? "opacity-60" : ""} ${selCxP.has(c.id) ? "bg-primary/5" : ""}`}>
+                        <td className="px-2 py-3">
+                          {c.estado !== "pagado" && (
+                            <input type="checkbox" className="h-4 w-4 accent-primary cursor-pointer"
+                              checked={selCxP.has(c.id)} onChange={() => toggleSelCxP(c.id)} />
+                          )}
+                        </td>
                         <td className="px-2 py-3">
                           <button onClick={() => setExpandedCxP(expandedCxP === c.id ? null : c.id)}
                             className="text-muted-foreground hover:text-foreground p-0.5">
@@ -689,7 +749,7 @@ export default function Cobros() {
                       </tr>
                       {expandedCxP === c.id && (
                         <tr key={`items-${c.id}`} className="bg-muted/20">
-                          <td colSpan={9} className="px-6 py-3">
+                          <td colSpan={10} className="px-6 py-3">
                             <CxPItemsPanel items={cxpItems} productos={productosMin}
                               onCrearProd={(it) => { setNuevoProdNombre(it.descripcion); setNuevoProdCodigo(it.codigo_proveedor ?? ""); setNuevoProdPrecioCosto(it.precio_unitario ? String(it.precio_unitario) : ""); setNuevoProdPrecioVenta(""); setDialogNuevoProd(it) }}
                               onEliminar={(itemId) => eliminarCxPItemMut.mutate(itemId)}
@@ -702,18 +762,22 @@ export default function Cobros() {
                 </tbody>
               </table>
         </div>
-              <Paginador page={pageCxP} total={cxps.length} perPage={perPage} onChange={setPageCxP} onPerPageChange={n => { setPerPage(n); setPageCxP(1) }} />
+              <Paginador page={pageCxP} total={cxpsFiltradas.length} perPage={perPage} onChange={setPageCxP} onPerPageChange={n => { setPerPage(n); setPageCxP(1) }} />
             </div>
           )}
 
           {/* Mobile cards */}
-          {!cargCxP && cxps.length > 0 && (
+          {!cargCxP && cxpsFiltradas.length > 0 && (
             <div className="md:hidden space-y-3">
-              {cxps.slice((pageCxP - 1) * perPage, pageCxP * perPage).map(c => (
+              {cxpsFiltradas.slice((pageCxP - 1) * perPage, pageCxP * perPage).map(c => (
                 <div key={c.id} className={`border rounded-lg bg-card overflow-hidden ${c.estado === "pagado" ? "opacity-70" : ""}`}>
                   <div className="p-4 space-y-2">
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
+                      {c.estado !== "pagado" && (
+                        <input type="checkbox" className="h-4 w-4 mt-1 accent-primary shrink-0"
+                          checked={selCxP.has(c.id)} onChange={() => toggleSelCxP(c.id)} />
+                      )}
+                      <div className="min-w-0 flex-1">
                         <p className="font-semibold truncate">{c.proveedor}</p>
                         <p className="text-xs text-muted-foreground truncate">{c.concepto}</p>
                       </div>
@@ -754,7 +818,7 @@ export default function Cobros() {
                   )}
                 </div>
               ))}
-              <Paginador page={pageCxP} total={cxps.length} perPage={perPage} onChange={setPageCxP} onPerPageChange={n => { setPerPage(n); setPageCxP(1) }} />
+              <Paginador page={pageCxP} total={cxpsFiltradas.length} perPage={perPage} onChange={setPageCxP} onPerPageChange={n => { setPerPage(n); setPageCxP(1) }} />
             </div>
           )}
         </div>
@@ -1109,18 +1173,33 @@ export default function Cobros() {
       </Dialog>
 
       {/* Dialog pagar todo a un proveedor */}
-      <Dialog open={!!pagandoProveedor} onClose={() => setPagandoProveedor(null)} className="max-w-md">
-        <DialogHeader onClose={() => setPagandoProveedor(null)}>
-          Pagar todo — {pagandoProveedor}
+      <Dialog open={!!pagandoGrupo} onClose={() => setPagandoGrupo(null)} className="max-w-md">
+        <DialogHeader onClose={() => setPagandoGrupo(null)}>
+          Pagar — {pagandoGrupo?.titulo}
         </DialogHeader>
         <DialogBody className="space-y-3">
-          <p className="text-sm text-muted-foreground">
-            Se pagarán las facturas pendientes de este proveedor, de la más antigua a la más reciente, hasta cubrir el monto ingresado.
+          <div className="rounded-lg border max-h-44 overflow-y-auto divide-y text-sm">
+            {facturasGrupo.map(f => (
+              <div key={f.id} className="flex items-center justify-between gap-2 px-3 py-1.5">
+                <div className="min-w-0">
+                  <p className="truncate">{f.concepto}</p>
+                  <p className="text-xs text-muted-foreground truncate">{f.proveedor} · {f.fecha_emision}</p>
+                </div>
+                <span className="font-medium tabular-nums shrink-0">{fmt(f.monto_total - f.monto_pagado)}</span>
+              </div>
+            ))}
+            <div className="flex items-center justify-between px-3 py-1.5 bg-muted/40 font-semibold">
+              <span>Total ({facturasGrupo.length} factura{facturasGrupo.length !== 1 ? "s" : ""})</span>
+              <span className="tabular-nums">{fmt(totalGrupo)}</span>
+            </div>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Se registra como un solo pago. Si el monto es menor al total, se cubren primero las facturas más antiguas.
           </p>
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1">
               <Label>Monto a pagar ($) *</Label>
-              <Input type="number" step="0.01" min="0.01" value={pagoTodoMonto} onChange={e => setPagoTodoMonto(e.target.value)} />
+              <Input type="number" step="0.01" min="0.01" max={totalGrupo.toFixed(2)} value={pagoTodoMonto} onChange={e => setPagoTodoMonto(e.target.value)} />
             </div>
             <div className="space-y-1">
               <Label>Fecha *</Label>
@@ -1148,13 +1227,17 @@ export default function Cobros() {
               </select>
             </div>
           </div>
+          <div className="space-y-1">
+            <Label>Referencia</Label>
+            <Input placeholder="Nro. de transferencia, cheque…" value={pagoTodoRef} onChange={e => setPagoTodoRef(e.target.value)} />
+          </div>
           <SaldoAviso cuentaId={pagoTodoCuentaId} monto={pagoTodoMonto} />
         </DialogBody>
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => setPagandoProveedor(null)}>Cancelar</Button>
+          <Button type="button" variant="outline" onClick={() => setPagandoGrupo(null)}>Cancelar</Button>
           <Button
             onClick={() => pagarTodoMut.mutate()}
-            disabled={pagarTodoMut.isPending || !pagoTodoCuentaId || !pagoTodoMonto}
+            disabled={pagarTodoMut.isPending || !pagoTodoCuentaId || !(Number(pagoTodoMonto) > 0) || Number(pagoTodoMonto) > totalGrupo + 0.01}
           >
             {pagarTodoMut.isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />} Confirmar pagos
           </Button>

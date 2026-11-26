@@ -113,6 +113,15 @@ class CxPPago(BaseModel):
     referencia: str | None = None
 
 
+class CxPPagoMultiple(BaseModel):
+    cxp_ids: list[int]
+    monto: float | None = None  # None = pagar completo lo pendiente de las facturas elegidas
+    cuenta_bancaria_id: int
+    fecha: date
+    metodo_pago: str
+    referencia: str | None = None
+
+
 class CxPOut(BaseModel):
     id: int
     proveedor: str
